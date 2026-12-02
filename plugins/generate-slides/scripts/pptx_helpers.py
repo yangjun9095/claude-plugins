@@ -9,7 +9,7 @@ Default style profile: Y.J. Kim's exemplar decks (2024-2025):
 - Colors: Black text, single blue (#036DEA) accent, no colored boxes
 - Bold: Never — hierarchy through font size and spacing only
 - Title position: top-aligned (~0.15")
-- Font sizes: title 40pt, subtitle 28pt, body 22pt, footnote 14pt
+- Font sizes: title 28pt, subtitle 22pt, body 22pt, footnote 14pt
 
 Override the default by calling ``load_style("path/to/slide-style.yaml")``.
 Partial YAML files are supported — only specified keys override the defaults.
@@ -30,6 +30,7 @@ Usage from a generated script:
 
 import subprocess
 import sys
+from io import BytesIO
 from pathlib import Path
 
 try:
@@ -45,6 +46,8 @@ from pptx.util import Inches, Pt, Emu
 from pptx.dml.color import RGBColor
 from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.enum.shapes import MSO_SHAPE
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+from pptx.oxml.ns import qn
 
 try:
     import yaml as _yaml
@@ -60,6 +63,13 @@ except ImportError:
 # overwritten again by a project-specific YAML via load_style(path).
 
 _HARDCODED_DEFAULTS = {
+    "template": {
+        "path": None,
+        "source": "",
+        "title_layout": None,
+        "section_layout": None,
+        "content_layout": None,
+    },
     "typography": {
         "body_font": "Avenir Light",
         "code_font": "PT Mono",
@@ -122,8 +132,8 @@ FONT_NAME = "Avenir Light"
 CODE_FONT = "PT Mono"
 
 # Font sizes (scaled for 13.333" wide canvas)
-TITLE_SIZE = 40
-SUBTITLE_SIZE = 28
+TITLE_SIZE = 28
+SUBTITLE_SIZE = 22
 BODY_SIZE = 22
 FOOTNOTE_SIZE = 14
 TABLE_SIZE = 16
@@ -178,6 +188,7 @@ def load_style(yaml_path=None):
     global FONT_NAME, CODE_FONT
     global TITLE_SIZE, SUBTITLE_SIZE, BODY_SIZE, FOOTNOTE_SIZE, TABLE_SIZE, CODE_SIZE
     global USE_BOLD, TITLE_SLIDE_BG, BULLET_EMPHASIS, CALLOUT_BG
+    global TEMPLATE_PATH, TEMPLATE_SOURCE, TITLE_LAYOUT, SECTION_LAYOUT, CONTENT_LAYOUT
 
     cfg = dict(_HARDCODED_DEFAULTS)
 
@@ -234,14 +245,48 @@ def load_style(yaml_path=None):
     BULLET_EMPHASIS = str(style["bullet_emphasis"]).lower()
     CALLOUT_BG = str(style["callout_bg"]).lower()
 
+    template = cfg["template"]
+    TEMPLATE_PATH = Path(template["path"]).expanduser() if template["path"] else None
+    TEMPLATE_SOURCE = template["source"]
+    TITLE_LAYOUT = template["title_layout"]
+    SECTION_LAYOUT = template["section_layout"]
+    CONTENT_LAYOUT = template["content_layout"]
+
 
 # ============================================================================
 # Presentation & Slide Setup
 # ============================================================================
 
 def new_presentation():
-    """Create a new 16:9 widescreen presentation."""
-    prs = Presentation()
+    """Create a presentation on the authoring canvas."""
+    template_path = TEMPLATE_PATH
+    if template_path is not None and not template_path.is_file():
+        print(f"WARNING: slide template not found: {template_path}. "
+              f"Get it from {TEMPLATE_SOURCE} and save it at that path. "
+              "Building the deck without the template.")
+        template_path = None
+    prs = Presentation(str(template_path)) if template_path is not None else Presentation()
+    if template_path is not None:
+        layouts = [layout for master in prs.slide_masters for layout in master.slide_layouts]
+        selected = {}
+        for role, name, index in (("title", TITLE_LAYOUT, 0),
+                                  ("section", SECTION_LAYOUT, 2),
+                                  ("content", CONTENT_LAYOUT, 6)):
+            if name is None:
+                selected[role] = layouts[min(index, len(layouts) - 1)]
+                continue
+            selected[role] = next((layout for layout in layouts if layout.name == name), None)
+            if selected[role] is None:
+                raise SystemExit(f"Slide layout {name!r} not found. Available layouts: "
+                                 + ", ".join(layout.name for layout in layouts))
+        for slide_id in list(prs.slides._sldIdLst):
+            prs.part.drop_rel(slide_id.rId)
+            prs.slides._sldIdLst.remove(slide_id)
+        native_size = (prs.slide_width, prs.slide_height)
+        canvas_size = (SLIDE_W, SLIDE_H)
+        prs.part._template_layouts = selected
+        prs.part._template_native = native_size
+        prs.save = lambda file: _save_template(prs, file, native_size, canvas_size)
     prs.slide_width = SLIDE_W
     prs.slide_height = SLIDE_H
     return prs
@@ -249,8 +294,106 @@ def new_presentation():
 
 def add_blank_slide(prs):
     """Add a blank slide to the presentation."""
-    layout = prs.slide_layouts[6]  # blank
+    layouts = getattr(prs.part, "_template_layouts", None)
+    layout = layouts["content"] if layouts else prs.slide_layouts[6]
     return prs.slides.add_slide(layout)
+
+
+def _scale_slide(slide, fx, fy):
+    """Scale explicit slide lengths and preserve layout inheritance."""
+    fs = min(fx, fy)
+    rules = {
+        "off": {"x": fx, "y": fy},
+        "ext": {"cx": fx, "cy": fy},
+        "chOff": {"x": fx, "y": fy},
+        "chExt": {"cx": fx, "cy": fy},
+        "ln": {"w": fs},
+        "bodyPr": {"lIns": fx, "rIns": fx, "tIns": fy, "bIns": fy},
+        "tcPr": {"marL": fx, "marR": fx, "marT": fy, "marB": fy},
+        "gridCol": {"w": fx},
+        "tr": {"h": fy},
+        "rPr": {"sz": fs, "spc": fs, "kern": fs},
+        "defRPr": {"sz": fs, "spc": fs, "kern": fs},
+        "endParaRPr": {"sz": fs, "spc": fs, "kern": fs},
+        "spcPts": {"val": fs},
+        "buSzPts": {"val": fs},
+        "pPr": {"marL": fx, "indent": fx},
+    }
+    rules = {qn("a:" + tag): attrs for tag, attrs in rules.items()}
+    for shape in list(slide.placeholders):
+        has_text = shape.has_text_frame and bool(shape.text_frame.text.strip())
+        has_picture = bool(shape.element.xpath(".//a:blip"))
+        if not has_text and not has_picture:
+            shape.element.getparent().remove(shape.element)
+    for body in slide.element.xpath(".//p:sp[not(p:nvSpPr/p:nvPr/p:ph)]/p:txBody/a:bodyPr"):
+        for attr, default in (("lIns", 91440), ("rIns", 91440),
+                              ("tIns", 45720), ("bIns", 45720)):
+            if body.get(attr) is None:
+                body.set(attr, str(default))
+    for cell in slide.element.xpath(".//a:tc"):
+        props = cell.get_or_add_tcPr()
+        for attr, default in (("marL", 91440), ("marR", 91440),
+                              ("marT", 45720), ("marB", 45720)):
+            if props.get(attr) is None:
+                props.set(attr, str(default))
+    for element in slide.element.iter():
+        for attr, factor in rules.get(element.tag, {}).items():
+            value = element.get(attr)
+            if value is not None:
+                element.set(attr, str(round(int(value) * factor)))
+
+
+def _save_template(prs, file, native_size, canvas_size):
+    """Save a scaled copy and leave the authoring deck unchanged."""
+    buffer = BytesIO()
+    type(prs).save(prs, buffer)
+    buffer.seek(0)
+    copy = Presentation(buffer)
+    copy.slide_width, copy.slide_height = native_size
+    fx = native_size[0] / canvas_size[0]
+    fy = native_size[1] / canvas_size[1]
+    for slide in copy.slides:
+        _scale_slide(slide, fx, fy)
+    used_layouts = {slide.slide_layout.part for slide in copy.slides}
+    for master in copy.slide_masters:
+        for layout_id in list(master.slide_layouts._sldLayoutIdLst):
+            part = master.part.related_part(layout_id.rId)
+            if part not in used_layouts and part.slide_layout.element.xpath(".//p:pic"):
+                master.slide_layouts._sldLayoutIdLst.remove(layout_id)
+                master.part.drop_rel(layout_id.rId)
+    copy.save(file)
+
+
+def _template_layouts(slide):
+    """Return template layouts for the slide's presentation."""
+    return getattr(slide.part.package.presentation_part, "_template_layouts", None)
+
+
+def _switch_template_layout(slide, layout):
+    """Change the layout and let the title inherit its geometry."""
+    for rel in list(slide.part.rels.values()):
+        if rel.reltype == RT.SLIDE_LAYOUT:
+            slide.part.drop_rel(rel.rId)
+    slide.part.relate_to(layout.part, RT.SLIDE_LAYOUT)
+    title = slide.shapes.title
+    if title is not None:
+        title.element.getparent().remove(title.element)
+    for placeholder in layout.placeholders:
+        if placeholder.placeholder_format.idx == 0:
+            slide.shapes.clone_placeholder(placeholder)
+            break
+    return slide.shapes.title
+
+
+def _write_placeholder_title(placeholder, text, size):
+    """Write one title run and inherit the layout color."""
+    frame = placeholder.text_frame
+    frame.clear()
+    run = frame.paragraphs[0].add_run()
+    run.text = text
+    run.font.size = Pt(size)
+    run.font.bold = USE_BOLD
+    run.font.name = FONT_NAME
 
 
 def set_slide_bg(slide, color):
@@ -346,6 +489,23 @@ def add_slide_title(slide, title, subtitle=None, color=BLACK):
     Title sits flush near the top for maximum content area.
     Respects USE_BOLD style flag.
     """
+    placeholder = slide.shapes.title
+    if placeholder is not None:
+        _write_placeholder_title(placeholder, title, TITLE_SIZE)
+        if subtitle:
+            # Shorten the title box so that it ends where the subtitle starts.
+            # The layout gives the box in template units. Convert them to the canvas.
+            native = getattr(slide.part.package.presentation_part, "_template_native", None)
+            sx = SLIDE_W / native[0] if native else 1.0
+            sy = SLIDE_H / native[1] if native else 1.0
+            left = int(placeholder.left * sx)
+            top = int(placeholder.top * sy)
+            width = int(placeholder.width * sx)
+            placeholder.left, placeholder.top, placeholder.width = left, top, width
+            placeholder.height = max(Inches(1.0) - top, Inches(0.3))
+            add_textbox(slide, LEFT_MARGIN, Inches(1.0), CONTENT_W, Inches(0.4),
+                        subtitle, font_size=SUBTITLE_SIZE, color=GREY, bold=False)
+        return
     add_textbox(slide, LEFT_MARGIN, TITLE_TOP, CONTENT_W, Inches(0.65),
                 title, font_size=TITLE_SIZE, bold=USE_BOLD, color=color)
     if subtitle:
@@ -613,6 +773,26 @@ def make_title_slide(slide, title, author, affiliation, date):
         text_color = BLACK
         sub_color = GREY
 
+    layouts = _template_layouts(slide)
+    if layouts:
+        placeholder = _switch_template_layout(slide, layouts["title"])
+        if placeholder is not None:
+            placeholder.left = LEFT_MARGIN
+            placeholder.top = Inches(3.2)
+            placeholder.width = CONTENT_W
+            placeholder.height = Inches(1.9)
+            _write_placeholder_title(placeholder, title, TITLE_SIZE + 8)
+            placeholder.text_frame.vertical_anchor = MSO_ANCHOR.BOTTOM
+            placeholder.text_frame.word_wrap = True
+        else:
+            add_textbox(slide, LEFT_MARGIN, Inches(3.2), CONTENT_W, Inches(1.9),
+                        title, font_size=TITLE_SIZE + 8, bold=USE_BOLD, color=text_color)
+        for text, top, size, color in ((author, 5.3, SUBTITLE_SIZE, text_color),
+                                       (affiliation, 5.8, FOOTNOTE_SIZE + 4, sub_color),
+                                       (date, 6.2, FOOTNOTE_SIZE + 4, sub_color)):
+            add_textbox(slide, LEFT_MARGIN, Inches(top), CONTENT_W, Inches(0.4),
+                        text, font_size=size, color=color)
+        return
     set_slide_bg(slide, bg)
     add_textbox(slide, Inches(1.0), Inches(1.8), Inches(11.3), Inches(1.6),
                 title, font_size=TITLE_SIZE, bold=USE_BOLD, color=text_color,
@@ -632,6 +812,16 @@ def make_content_slide(slide, title, subtitle=None):
 
 def make_section_slide(slide, section_title, bg_color=None):
     """Build a section divider slide (large centered text)."""
+    layouts = _template_layouts(slide)
+    if layouts:
+        placeholder = _switch_template_layout(slide, layouts["section"])
+        if placeholder is not None:
+            # A section title is twice the title size. On a 10 in template, the save
+            # scales a 32 pt canvas title to 24 pt and this section title to 48 pt.
+            _write_placeholder_title(placeholder, section_title, TITLE_SIZE * 2)
+        else:
+            add_slide_title(slide, section_title)
+        return
     if bg_color:
         set_slide_bg(slide, bg_color)
     text_color = WHITE if bg_color else BLACK

@@ -49,7 +49,7 @@ Use `figure-style` for one plot. Use `scientific-figure` for a complete figure o
 
 ### `generate-slides`
 
-Scans the working directory for figures, reads the notes and notebooks, and proposes a slide outline. You approve the outline. The plugin then writes a Python script that builds a 16:9 `.pptx` deck with `python-pptx`.
+Scans the working directory for figures, reads the notes and notebooks, and proposes a slide outline. You approve the outline. The plugin then writes a Python script that builds a 16:9 `.pptx` deck with `python-pptx`. A style file can name a `.pptx` template, for example the slide template of your institution, and the deck then uses its layouts.
 
 ```
 /generate-slides                              # a deck for a talk of 15 minutes
