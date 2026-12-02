@@ -45,7 +45,9 @@ THANK_YOU_PATTERNS = [
 
 
 def _get_slide_title(slide):
-    """Return the first text box's text as the slide title, or None."""
+    """Prefer the title placeholder, then the first text box."""
+    if slide.shapes.title is not None:
+        return slide.shapes.title.text.strip() or None
     for shape in slide.shapes:
         if shape.has_text_frame:
             text = shape.text_frame.text.strip()
@@ -131,15 +133,27 @@ def check_figure_bounds(prs):
             if shape.shape_type == 13:  # Picture
                 right = shape.left + shape.width
                 bottom = shape.top + shape.height
-                if right > SLIDE_W_EMU:
-                    overflow_in = (right - SLIDE_W_EMU) / 914400
+                if right > prs.slide_width:
+                    overflow_in = (right - prs.slide_width) / 914400
                     issues.append(f"Slide {i}: image overflows right edge by {overflow_in:.2f}\"")
-                if bottom > SLIDE_H_EMU:
-                    overflow_in = (bottom - SLIDE_H_EMU) / 914400
+                if bottom > prs.slide_height:
+                    overflow_in = (bottom - prs.slide_height) / 914400
                     issues.append(f"Slide {i}: image overflows bottom edge by {overflow_in:.2f}\"")
     if issues:
         return CheckResult("Figure bounds", False, "; ".join(issues))
     return CheckResult("Figure bounds", True)
+
+
+def check_shape_bounds(prs):
+    """Check every shape against all four slide edges."""
+    issues = []
+    for i, slide in enumerate(prs.slides, 1):
+        for shape in slide.shapes:
+            if (shape.left < 0 or shape.top < 0
+                    or shape.left + shape.width > prs.slide_width
+                    or shape.top + shape.height > prs.slide_height):
+                issues.append(f"Slide {i}: {shape.name!r} extends past a slide edge")
+    return CheckResult("Shape bounds", not issues, "; ".join(issues[:5]))
 
 
 def check_font_consistency(prs, expected_font=None):
@@ -203,6 +217,8 @@ def check_shape_overlaps(prs):
     OVERLAP_TOLERANCE_EMU of penetration in both axes.
     """
     issues = []
+    x_tolerance = round(OVERLAP_TOLERANCE_EMU * prs.slide_width / SLIDE_W_EMU)
+    y_tolerance = round(OVERLAP_TOLERANCE_EMU * prs.slide_height / SLIDE_H_EMU)
     for i, slide in enumerate(prs.slides, 1):
         shapes = list(slide.shapes)
         for a_idx in range(len(shapes)):
@@ -211,7 +227,7 @@ def check_shape_overlaps(prs):
                 # Compute overlap in x and y
                 x_overlap = min(a.left + a.width, b.left + b.width) - max(a.left, b.left)
                 y_overlap = min(a.top + a.height, b.top + b.height) - max(a.top, b.top)
-                if x_overlap > OVERLAP_TOLERANCE_EMU and y_overlap > OVERLAP_TOLERANCE_EMU:
+                if x_overlap > x_tolerance and y_overlap > y_tolerance:
                     # Identify shape types for the message
                     def _desc(s):
                         if s.shape_type == 13:
@@ -230,37 +246,38 @@ def check_shape_overlaps(prs):
 
 
 def check_margin_compliance(prs):
-    """Verify all shapes stay within the slide margins (not just slide edges).
-
-    Content should respect:
-    - Left margin: 0.8" (MARGIN_EMU)
-    - Right margin: slide_width - 0.8"
-    - Bottom margin: slide_height - 0.3"
-
-    The title slide (slide 1) uses different positioning and is skipped.
-    """
+    """Check scaled margins, except on covers and inherited title boxes."""
     issues = []
-    right_limit = SLIDE_W_EMU - MARGIN_EMU
-    bottom_limit = SLIDE_H_EMU - BOT_MARGIN_EMU
+    fx = prs.slide_width / SLIDE_W_EMU
+    fy = prs.slide_height / SLIDE_H_EMU
+    margin = round(MARGIN_EMU * fx)
+    x_tolerance = round(OVERLAP_TOLERANCE_EMU * fx)
+    y_tolerance = round(OVERLAP_TOLERANCE_EMU * fy)
+    right_limit = prs.slide_width - margin
+    bottom_limit = prs.slide_height - round(BOT_MARGIN_EMU * fy)
 
     for i, slide in enumerate(prs.slides, 1):
         if i == 1:  # title slide has its own layout
             continue
         for shape in slide.shapes:
+            title = slide.shapes.title
+            if (title is not None and shape.element is title.element
+                    and not shape.element.xpath("./p:spPr/a:xfrm/a:off | ./p:spPr/a:xfrm/a:ext")):
+                continue
             shape_right = shape.left + shape.width
             shape_bottom = shape.top + shape.height
 
-            if shape.left < MARGIN_EMU - OVERLAP_TOLERANCE_EMU:
-                intrusion = (MARGIN_EMU - shape.left) / 914400
+            if shape.left < margin - x_tolerance:
+                intrusion = (margin - shape.left) / 914400
                 desc = "image" if shape.shape_type == 13 else "shape"
                 issues.append(f"Slide {i}: {desc} starts {intrusion:.2f}\" inside left margin")
 
-            if shape_right > right_limit + OVERLAP_TOLERANCE_EMU:
+            if shape_right > right_limit + x_tolerance:
                 intrusion = (shape_right - right_limit) / 914400
                 desc = "image" if shape.shape_type == 13 else "shape"
                 issues.append(f"Slide {i}: {desc} extends {intrusion:.2f}\" past right margin")
 
-            if shape_bottom > bottom_limit + OVERLAP_TOLERANCE_EMU:
+            if shape_bottom > bottom_limit + y_tolerance:
                 intrusion = (shape_bottom - bottom_limit) / 914400
                 desc = "image" if shape.shape_type == 13 else "shape"
                 issues.append(f"Slide {i}: {desc} extends {intrusion:.2f}\" past bottom margin")
@@ -278,7 +295,7 @@ def check_text_alignment(prs):
     but noticeable amount (0.1"–0.5"), they look sloppy.
     """
     issues = []
-    alignment_tolerance = 91440  # 0.1" — tighter than overlap tolerance
+    alignment_tolerance = round(91440 * prs.slide_width / SLIDE_W_EMU)
 
     for i, slide in enumerate(prs.slides, 1):
         if i == 1:  # title slide
@@ -331,6 +348,7 @@ def verify(pptx_path, expected_font=None):
         check_action_titles(prs),
         check_ghost_deck(prs),
         check_figure_bounds(prs),
+        check_shape_bounds(prs),
         check_margin_compliance(prs),
         check_shape_overlaps(prs),
         check_text_alignment(prs),
@@ -343,10 +361,37 @@ def verify(pptx_path, expected_font=None):
 
 
 def main():
+    global MARGIN_EMU
     parser = argparse.ArgumentParser(description="Verify a generated PPTX slide deck.")
     parser.add_argument("pptx", help="Path to the .pptx file to verify")
     parser.add_argument("--font", default=None, help="Expected body font (default: Avenir Light)")
+    parser.add_argument("--style", help="Style name or the path of a style YAML. "
+                        "NAME selects slide-style-NAME.yaml beside this script; "
+                        "minimal selects slide-style-default.yaml.")
     args = parser.parse_args()
+
+    MARGIN_EMU = 731520
+    expected_font = args.font
+    if args.style:
+        here = Path(__file__).resolve().parent
+        sys.path.insert(0, str(here))
+        import pptx_helpers
+        if "/" in args.style or Path(args.style).suffix in (".yaml", ".yml"):
+            style_path = Path(args.style).expanduser()
+        else:
+            stem = "default" if args.style == "minimal" else args.style
+            style_path = here / f"slide-style-{stem}.yaml"
+        if not style_path.is_file():
+            names = sorted("minimal" if p.stem == "slide-style-default"
+                           else p.stem[len("slide-style-"):]
+                           for p in here.glob("slide-style-*.yaml"))
+            print(f"ERROR: Style not found: {args.style!r}. "
+                  f"Use {', '.join(names)} or the path of a style file.")
+            sys.exit(2)
+        pptx_helpers.load_style(style_path)
+        MARGIN_EMU = int(pptx_helpers.LEFT_MARGIN)
+        if expected_font is None:
+            expected_font = pptx_helpers.FONT_NAME
 
     if not Path(args.pptx).exists():
         print(f"ERROR: File not found: {args.pptx}")
@@ -355,7 +400,7 @@ def main():
     print(f"Verifying: {args.pptx}")
     print("=" * 60)
 
-    results, all_passed = verify(args.pptx, expected_font=args.font)
+    results, all_passed = verify(args.pptx, expected_font=expected_font)
 
     for r in results:
         print(r)
