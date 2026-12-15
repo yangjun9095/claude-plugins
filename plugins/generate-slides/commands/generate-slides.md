@@ -71,6 +71,14 @@ ls -1 ./slide-style.yaml ./docs/slide-style.yaml ./.claude/slide-style.yaml 2>/d
 If found, the generated script should call `load_style("path")` after importing pptx_helpers.
 If not found, the bundled default (YJK minimal) is used automatically.
 
+**0b3. Check the template.** A style file can name a `.pptx` template in its `template:` section. The deck then takes the slide master, the layouts and the slide size of that file. Read the style file. If `template.path` is set, check that the file exists:
+
+```bash
+ls -l TEMPLATE_PATH 2>/dev/null || echo "NO_TEMPLATE"
+```
+
+If the command prints `NO_TEMPLATE`, tell the user where to get the file (`template.source` in the style file). Then ask the user to supply the file or to continue without it. Without the file, the script prints a warning and builds a blank deck in the fonts and colors of the style.
+
 **0c. Gather context — run these commands in parallel:**
 
 ```bash
@@ -257,12 +265,13 @@ for p in [Path("slide-style.yaml"), Path("docs/slide-style.yaml"), Path(".claude
 **4b. Styling rules for the generated script:**
 
 - **Action titles**: Every slide title is a complete sentence stating the takeaway (not a topic label). See the Action Title Rule in Step 2.
-- **Title slide**: White background, black text — clean and minimal
+- **Canvas**: Place every shape in inches on the 13.333 × 7.5 in canvas, also with a template. Use `SLIDE_W` and `SLIDE_H` for the canvas size. Do not read `prs.slide_width`, because a template deck can have a different size.
+- **Title slide**: White background, black text — clean and minimal. With a template, `make_title_slide()` uses the title layout of the template.
 - **Content slides**: White background, black text, action title at top
 - **No bold anywhere**: Hierarchy is conveyed through font size and spacing only. Never set `bold=True`.
 - **Font**: Avenir Light (`FONT_NAME`) for all text, PT Mono (`CODE_FONT`) for code blocks
-- **Font sizes**: 28pt titles, 22pt subtitles, 22pt body, 16pt tables, 14pt footnotes, 12pt code
-- **Title position**: Top-aligned (~0.15" from top) to maximize content area
+- **Font sizes**: 28pt titles, 22pt subtitles, 22pt body, 16pt tables, 14pt footnotes, 12pt code. Use the size constants (`TITLE_SIZE`, `BODY_SIZE` and the others), not numbers. The sizes are canvas points; with a template, the save scales them with the slide.
+- **Title position**: Top-aligned (~0.15" from top) to maximize content area. With a template, the helpers put the title into the title placeholder of the layout.
 - **Colors**: Use color very sparingly. Black text (#000000), single blue accent (#036DEA). No colored text boxes.
 - **Bullet emphasis**: Use blue accent color on key-term prefixes instead of bold (tuples render the first element in blue)
 - **Callout boxes**: White background with thin grey border, NOT colored backgrounds
@@ -278,8 +287,9 @@ for p in [Path("slide-style.yaml"), Path("docs/slide-style.yaml"), Path(".claude
 - `add_figure` automatically clamps images to slide bounds (no overflow), but prefer explicit sizing
 - For side-by-side figures: width ~5.5-6.0 inches each
 - For full-width figures: width ~10.0-11.0 inches
-- Place figures below the title area (top >= Inches(1.2))
-- **Never place figures that extend past the right edge** (`left + width <= Inches(13.0)`) **or bottom edge** (`top + height <= Inches(7.2)`)
+- Place figures below the title area (`top >= TOP_MARGIN`, 1.2 in in the default style)
+- Keep figures inside the margins of the style: `left >= LEFT_MARGIN` and `left + width <= LEFT_MARGIN + CONTENT_W`
+- **Never place figures that extend past the bottom edge** (`top + height <= Inches(7.2)`)
 
 **4c2. Matplotlib figure generation rules (when creating figures for slides):**
 
@@ -295,6 +305,7 @@ for p in [Path("slide-style.yaml"), Path("docs/slide-style.yaml"), Path(".claude
 **4d. Content guidelines per slide type:**
 
 - **Title slide**: Use `make_title_slide()` — white bg, title, author, affiliation, date
+- **Section slides**: Use `make_section_slide()` with one short title
 - **Content slides**: Use `make_content_slide()` then `add_bullets()` — 3-5 bullets max, no bold
 - **Results slides**: Table or figure + 2-3 interpretation bullets below/beside
 - **Comparison slides**: Side-by-side layout (figure left + text right, or two figures)
@@ -324,6 +335,8 @@ print(f'Embedded {total_img} images')
 ```bash
 python ${CLAUDE_SKILL_DIR}/scripts/verify_slides.py OUTPUT_PATH
 ```
+
+If the script loaded a project style file, add `--style PATH` with the path of that file. The verifier then reads the font and the margins of that style. It always reads the slide size of the deck.
 
 The verifier checks: action titles, figure bounds, font consistency, no "Thank You" ending, and content density. If any check fails, fix the issue in the generation script and re-run Steps 4e-4f before proceeding. The ghost deck test output is informational — review it to confirm the title sequence tells a coherent story.
 
@@ -361,9 +374,9 @@ If `docs/slides/` doesn't exist, create it. If a file with the same name exists,
 
 For the full helper function reference, style YAML schema, and color/layout/typography constants, see [references/style-guide.md](../references/style-guide.md).
 
-Quick reference: `scripts/pptx_helpers.py` provides `new_presentation()`, `add_blank_slide()`, `add_slide_title()`, `add_bullets()`, `add_figure()`, `add_table()`, `add_code_box()`, `add_callout_box()`, `make_title_slide()`, `make_content_slide()`, `load_style()`.
+Quick reference: `scripts/pptx_helpers.py` provides `new_presentation()`, `add_blank_slide()`, `add_slide_title()`, `add_bullets()`, `add_figure()`, `add_table()`, `add_code_box()`, `add_callout_box()`, `make_title_slide()`, `make_section_slide()`, `make_content_slide()`, `load_style()`.
 
-To customize the style, place a `slide-style.yaml` in your project root (partial YAML OK — only specified keys override defaults). See the style guide for the full schema.
+To customize the style, place a `slide-style.yaml` in your project root (partial YAML OK — only specified keys override defaults). See the style guide for the full schema. A style file can also name a `.pptx` template, such as the template of your institution; see "Building on a template" in the style guide.
 
 ---
 
@@ -384,7 +397,7 @@ The bundled verifier at `scripts/verify_slides.py` performs automated quality ch
 | **Content density** | Slides with >6 bullets |
 | **Colorbar occlusion** | Matplotlib colorbars overlapping plot data area |
 
-Run after generation: `python ${CLAUDE_SKILL_DIR}/scripts/verify_slides.py output.pptx`
+Run after generation: `python ${CLAUDE_SKILL_DIR}/scripts/verify_slides.py output.pptx`, plus `--style PATH` when the deck uses a project style file.
 
 ---
 
@@ -399,6 +412,8 @@ Run after generation: `python ${CLAUDE_SKILL_DIR}/scripts/verify_slides.py outpu
 - **User provides very specific slide content**: Honor their exact wording — don't paraphrase or "improve" their text.
 - **Mixed content in directory**: Ask user which project/analysis to focus on.
 - **Custom slide-style.yaml**: Partial overrides OK — only specified keys are overridden. The rest use the bundled default.
+- **Template file missing**: Follow Step 0b3. Build without the template only when the user agrees, and say so in the report of Step 5.
+- **Layout name not in the template**: The script stops and lists the layout names of the template. Correct the name in the style file.
 
 ---
 

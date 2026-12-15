@@ -80,6 +80,21 @@ style:
 
 Full schema is in [`references/style-guide.md`](references/style-guide.md).
 
+### Building on a template
+
+A style file can name a `.pptx` template, for example the slide template of your institution. The deck then takes the master, the layouts and the slide size of the template, and each slide title goes into the title placeholder of its layout:
+
+```yaml
+template:
+  path: "~/.claude/templates/my-template.pptx"
+  source: "where your team gets the file"
+  title_layout: "Title Slide"
+  section_layout: "Section Header"
+  content_layout: "Title Only"
+```
+
+Keep the template outside your repository if you may not share it. If the file is missing, the script prints a warning and builds a blank deck. The style guide gives the details.
+
 ## What's included
 
 ```
